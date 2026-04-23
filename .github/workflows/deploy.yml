@@ -1,0 +1,143 @@
+# Deploy Workflow
+# Handles deployment to Kubernetes clusters with support for ArgoCD and kubectl
+
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target environment'
+        required: true
+        type: string
+      tag:
+        description: 'Image tag to deploy'
+        required: true
+        type: string
+      cloud_provider_account_location_cluster:
+        description: "The cloud provider, account/project, location and cluster name (e.g. 'gcp/my-project/us-central1/my-cluster' or 'aws/123456789/us-east-1/my-cluster')"
+        required: true
+        type: string
+      deploy_config_source:
+        description: |
+          Deployment source ([<repo>][@<ref>][:<path>]), e.g. Acme/deployment@main:services/payment.
+          If not set, uses current repository, default (main/master) branch, repo root path.
+          Examples: @my-branch, :services/payment, Acme/deployments@main:services/api
+          See https://github.com/skyhook-io/parse-deploy-config-source for more details.
+        required: false
+        type: string
+      service_name:
+        description: 'Service name'
+        required: false
+        type: string
+      image:
+        description: 'Full image URL without tag (e.g. 123456789.dkr.ecr.us-east-1.amazonaws.com/my-service)'
+        required: false
+        type: string
+      env_files_patches:
+        description: 'JSON object mapping file paths to key-value pairs (can be base64 encoded)'
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      tag:
+        type: string
+        required: true
+      cloud_provider_account_location_cluster:
+        type: string
+        required: true
+      deploy_config_source:
+        type: string
+        required: false
+      service_name:
+        type: string
+        required: false
+      image:
+        type: string
+        required: false
+      env_files_patches:
+        type: string
+        required: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: write
+      id-token: write
+
+    steps:
+      - name: Parse cloud provider and cluster configuration
+        uses: skyhook-io/parse-cloud-provider-cluster@v1
+        id: cloud-provider-cluster
+        with:
+          cloud_provider_cluster: ${{ inputs.cloud_provider_account_location_cluster }}
+
+      - name: Parse deployment config source
+        uses: skyhook-io/parse-deploy-config-source@v1
+        id: deploy_source
+        with:
+          source: ${{ inputs.deploy_config_source }}
+          environment: ${{ inputs.environment }}
+
+      - name: Setup GitHub authentication
+        uses: skyhook-io/github-auth-token@v1
+        id: github-auth
+        env:
+          IS_SEPARATE_DEPLOY_REPO: ${{ steps.deploy_source.outputs.is_separate_deploy_repo }}
+        with:
+          github_pat: ${{ env.IS_SEPARATE_DEPLOY_REPO == 'true' && secrets.GHA_PAT || '' }}
+          github_app_id: ${{ env.IS_SEPARATE_DEPLOY_REPO == 'true' && secrets.GH_APP_ID || '' }}
+          github_app_private_key: ${{ env.IS_SEPARATE_DEPLOY_REPO == 'true' && secrets.GH_APP_PK || '' }}
+      
+      - name: Checkout deployment repository
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ steps.deploy_source.outputs.repository || github.repository }}
+          ref: ${{ steps.deploy_source.outputs.ref }}
+          token: ${{ steps.github-auth.outputs.token }}
+      
+      - name: Apply env file patches
+        uses: skyhook-io/patch-env-files@v1
+        if: inputs.env_files_patches != ''
+        with:
+          patches: ${{ inputs.env_files_patches }}
+          path: ${{ steps.deploy_source.outputs.overlay_dir }}
+
+      - name: Authenticate with cloud provider and setup kubectl
+        uses: skyhook-io/cloud-login@v1
+        with:
+          provider: ${{ steps.cloud-provider-cluster.outputs.provider }}
+          account: ${{ steps.cloud-provider-cluster.outputs.account }}
+          location: ${{ steps.cloud-provider-cluster.outputs.location }}
+          cluster: ${{ steps.cloud-provider-cluster.outputs.cluster }}
+          # Only credentials for detected cloud providers are included below.
+          # To use different credentials per service/environment, use the following pattern:
+          #   gcp_credentials_json: ${{ secrets[format('GCP_CREDENTIALS_%s', env.SERVICE_NAME)] || secrets.GCP_CREDENTIALS }}
+          # GCP Workload Identity Federation (recommended)
+          gcp_workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          gcp_service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
+          # Service account key authentication (uncomment if not using WIF):
+          # gcp_credentials_json: ${{ secrets.GCP_CREDENTIALS }}
+
+      - name: Deploy to Kubernetes
+        uses: skyhook-io/kustomize-deploy@v1
+        id: deploy
+        with:
+          overlay_dir: ${{ steps.deploy_source.outputs.overlay_dir }}
+          service_name: ${{ inputs.service_name }}
+          image: ${{ inputs.image }}
+          tag: ${{ inputs.tag }}
+          environment: ${{ inputs.environment }}
+          ensure_service_image: true
+
+      - name: Wait for deployment to complete
+        uses: skyhook-io/wait-for-deployment@v1
+        continue-on-error: true
+        with:
+          namespace: ${{ steps.deploy.outputs.namespace }}
+          workloads_json: ${{ steps.deploy.outputs.workloads_json }}

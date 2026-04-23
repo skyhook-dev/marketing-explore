@@ -1,0 +1,5 @@
+services:
+  - name: marketing-explore
+    path: .
+    deploymentRepo: skyhook-dev/deployment
+    deploymentRepoPath: marketing-explore
